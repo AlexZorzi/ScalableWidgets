@@ -53,6 +53,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.owlynights.scalablecapitalwidgets.R
+import com.owlynights.scalablecapitalwidgets.login.LoginUi
 import kotlinx.coroutines.launch
 
 @Composable
@@ -65,7 +66,7 @@ fun LoginScreen(
     val context = LocalContext.current
     var openedCode by rememberSaveable { mutableStateOf<String?>(null) }
     LaunchedEffect(login) {
-        if (login is LoginUi.AwaitingBrowser && openedCode != login.userCode) {
+        if (login is LoginUi.AwaitingBrowser && login.openBrowser && openedCode != login.userCode) {
             openedCode = login.userCode
             openLoginPage(context, login.url)
         }

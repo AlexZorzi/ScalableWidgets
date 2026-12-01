@@ -11,11 +11,11 @@ import com.owlynights.scalablecapitalwidgets.api.ReloginRequiredException
 import com.owlynights.scalablecapitalwidgets.data.AppSettings
 import com.owlynights.scalablecapitalwidgets.data.AuthState
 import com.owlynights.scalablecapitalwidgets.data.ListSource
-import com.owlynights.scalablecapitalwidgets.data.LoginStage
 import com.owlynights.scalablecapitalwidgets.data.Period
 import com.owlynights.scalablecapitalwidgets.data.PickedTitle
 import com.owlynights.scalablecapitalwidgets.data.PortfolioSnapshot
 import com.owlynights.scalablecapitalwidgets.data.Position
+import com.owlynights.scalablecapitalwidgets.login.LoginUi
 import com.owlynights.scalablecapitalwidgets.data.WidgetTap
 import com.owlynights.scalablecapitalwidgets.telemetry.Telemetry
 import com.owlynights.scalablecapitalwidgets.widget.WidgetTicker
@@ -29,15 +29,6 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-
-sealed interface LoginUi {
-    data object Idle : LoginUi
-    data object Starting : LoginUi
-    data class AwaitingBrowser(val userCode: String, val url: String) : LoginUi
-    data object AwaitingSecondFactor : LoginUi
-    data object LoadingPortfolio : LoginUi
-    data class Failed(val message: String) : LoginUi
-}
 
 data class SearchUi(
     val query: String = "",
@@ -53,8 +44,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val snapshot: StateFlow<PortfolioSnapshot?> = graph.snapshots.snapshot
     val settings: StateFlow<AppSettings> = graph.settings.settings
 
-    private val _login = MutableStateFlow<LoginUi>(LoginUi.Idle)
-    val login: StateFlow<LoginUi> = _login.asStateFlow()
+    val login: StateFlow<LoginUi> = graph.login.state
 
     private val _refreshing = MutableStateFlow(false)
     val refreshing: StateFlow<Boolean> = _refreshing.asStateFlow()
@@ -65,11 +55,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _search = MutableStateFlow(SearchUi())
     val search: StateFlow<SearchUi> = _search.asStateFlow()
 
-    private var loginJob: Job? = null
     private var searchJob: Job? = null
     private var customListChanged = false
 
     init {
+        // Finish a login the system interrupted while the user was in the browser.
+        graph.login.resume()
         viewModelScope.launch { runCatching { WidgetTicker.sync(application) } }
         if (auth.value is AuthState.SignedIn) {
             RefreshWorker.schedule(application, settings.value.refreshMinutes)
@@ -78,45 +69,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun startLogin() {
-        loginJob?.cancel()
-        loginJob = viewModelScope.launch {
-            _login.value = LoginUi.Starting
-            Telemetry.event(getApplication(), "login_step", "step" to "started")
-            try {
-                val pending = graph.sessions.beginLogin()
-                _login.value = LoginUi.AwaitingBrowser(pending.deviceCode.userCode, pending.loginUrl)
-                graph.sessions.completeLogin(pending) { stage ->
-                    _login.value = when (stage) {
-                        LoginStage.WaitingForBrowser -> LoginUi.AwaitingBrowser(pending.deviceCode.userCode, pending.loginUrl)
-                        LoginStage.WaitingForSecondFactor -> {
-                            Telemetry.event(getApplication(), "login_step", "step" to "second_factor")
-                            LoginUi.AwaitingSecondFactor
-                        }
-                        LoginStage.LoadingPortfolio -> LoginUi.LoadingPortfolio
-                    }
-                }
-                Telemetry.event(getApplication(), "login_step", "step" to "success")
-                graph.settings.clearAccount()
-                runCatching { graph.repository.loadFirstName() }
-                refreshNow()
-                RefreshWorker.schedule(getApplication(), settings.value.refreshMinutes)
-                _login.value = LoginUi.Idle
-            } catch (e: CancellationException) {
-                _login.value = LoginUi.Idle
-                throw e
-            } catch (e: Exception) {
-                // Only the error type: messages can contain server details.
-                Telemetry.event(getApplication(), "login_step", "step" to "failed", "error" to e.javaClass.simpleName)
-                _login.value = LoginUi.Failed(e.message ?: e.javaClass.simpleName)
-            }
-        }
-    }
+    fun startLogin() = graph.login.start()
 
-    fun cancelLogin() {
-        loginJob?.cancel()
-        _login.value = LoginUi.Idle
-    }
+    fun cancelLogin() = graph.login.cancel()
 
     fun refresh() {
         viewModelScope.launch { refreshNow() }

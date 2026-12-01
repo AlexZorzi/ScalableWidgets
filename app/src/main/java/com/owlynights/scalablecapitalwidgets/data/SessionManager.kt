@@ -12,6 +12,7 @@ import com.owlynights.scalablecapitalwidgets.api.Queries
 import com.owlynights.scalablecapitalwidgets.api.ReloginRequiredException
 import com.owlynights.scalablecapitalwidgets.api.ScalableConfig
 import com.owlynights.scalablecapitalwidgets.api.UnauthorizedException
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -21,15 +22,21 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import java.io.IOException
 
 class PendingLogin internal constructor(
     internal val key: DpopKey,
     val deviceCode: DeviceCode,
+    /** When the login code stops working (epoch millis). */
+    internal val expiresAt: Long,
+    /** Set once the browser login is confirmed; the session still needs the 2FA step. */
+    internal var session: Session? = null,
+    internal var mfaSessionId: String? = null,
+    internal var mfaDeadline: Long = 0,
 ) {
     /** Link that pre-fills the user code, falling back to the plain verification page. */
     val loginUrl: String get() = deviceCode.verificationUriComplete ?: deviceCode.verificationUri
 }
-
 /**
  * Owns the OAuth session: device-code login with the trusted-device 2FA step,
  * proactive token refresh and logout. All network work runs on [Dispatchers.IO].
@@ -43,85 +50,173 @@ class SessionManager(context: Context) {
 
     suspend fun beginLogin(): PendingLogin = withContext(Dispatchers.IO) {
         val key = DpopKey.create()
-        PendingLogin(key, AuthApi.requestDeviceCode(key))
+        val device = AuthApi.requestDeviceCode(key)
+        PendingLogin(key, device, System.currentTimeMillis() + device.expiresInSeconds * 1000)
+            .also(::savePending)
     }
 
-    /** Polls until the browser login is confirmed, then completes 2FA and stores the session. */
-    suspend fun completeLogin(pending: PendingLogin, onStage: (LoginStage) -> Unit) =
+    /**
+     * The login that was in progress when the system killed the app, if it can still be
+     * finished: the code hasn't expired and the signing key is still the one it was made with.
+     */
+    fun restorePendingLogin(): PendingLogin? {
+        val json = store.get(PENDING)?.let { runCatching { JSONObject(it) }.getOrNull() } ?: return null
+        val pending = runCatching {
+            val key = DpopKey.loadExisting()?.takeIf { it.thumbprint == json.getString("thumbprint") }
+                ?: return@runCatching null
+            PendingLogin(
+                key = key,
+                deviceCode = DeviceCode(
+                    deviceCode = json.getString("deviceCode"),
+                    userCode = json.getString("userCode"),
+                    verificationUri = json.getString("verificationUri"),
+                    verificationUriComplete = json.optString("verificationUriComplete").takeIf { it.isNotBlank() },
+                    expiresInSeconds = 0,
+                    intervalSeconds = json.getLong("interval"),
+                ),
+                expiresAt = json.getLong("expiresAt"),
+                session = json.optString("session").takeIf { it.isNotBlank() }?.let(Session::fromJson),
+                mfaSessionId = json.optString("mfaSessionId").takeIf { it.isNotBlank() },
+                mfaDeadline = json.optLong("mfaDeadline"),
+            )
+        }.getOrNull()
+        val now = System.currentTimeMillis()
+        val stillValid = pending != null && when {
+            pending.session == null -> now < pending.expiresAt
+            pending.mfaSessionId != null -> now < pending.mfaDeadline
+            else -> true
+        }
+        if (!stillValid) {
+            clearPending()
+            return null
+        }
+        return pending
+    }
+
+    /** Gives up on a login: revokes tokens it already received and forgets it. */
+    suspend fun abandonLogin(pending: PendingLogin?) = withContext(Dispatchers.IO) {
+        pending?.session?.let { revokeQuietly(it, pending.key) }
+        clearPending()
+    }
+
+    /**
+     * Waits until the browser login is confirmed, then completes 2FA and stores the session.
+     * Every step is saved, so a login the system interrupted can be resumed with [restorePendingLogin].
+     */
+    suspend fun completeLogin(pending: PendingLogin, pollImmediately: Boolean, onStage: (LoginStage) -> Unit) =
         withContext(Dispatchers.IO) {
-            val device = pending.deviceCode
-            val deadline = System.currentTimeMillis() + device.expiresInSeconds * 1000
-            var interval = device.intervalSeconds
-            onStage(LoginStage.WaitingForBrowser)
-            while (true) {
-                if (System.currentTimeMillis() >= deadline) {
-                    throw LoginFailedException("The login code expired. Please try again.")
-                }
-                delay(interval * 1000)
-                when (val poll = AuthApi.pollDeviceToken(device.deviceCode, pending.key)) {
-                    DevicePoll.Pending -> Unit
-                    DevicePoll.SlowDown -> interval += 2
-                    is DevicePoll.Authorized -> {
-                        val tokens = poll.tokens
-                        val claims = AccessTokenClaims.parse(tokens.accessToken)
-                        val now = nowSeconds()
-                        val session = Session(
-                            accessToken = tokens.accessToken,
-                            refreshToken = tokens.refreshToken,
-                            expiresAt = tokens.expiresInSeconds?.let { now + it } ?: claims.expiresAt,
-                            personId = claims.personId,
-                            dpopThumbprint = pending.key.thumbprint,
-                            loginAt = now,
-                        )
-                        try {
-                            secondFactor(GraphqlClient(pending.key), session, onStage)
-                        } catch (e: Exception) {
-                            revokeQuietly(session, pending.key)
-                            throw LoginFailedException("2FA verification on your trusted device failed.")
-                        }
-                        saveSession(session)
-                        onStage(LoginStage.LoadingPortfolio)
-                        return@withContext
-                    }
+            val session = pending.session ?: pollForSession(pending, pollImmediately, onStage).also {
+                pending.session = it
+                savePending(pending)
+            }
+            onStage(LoginStage.BrowserConfirmed)
+            try {
+                secondFactor(GraphqlClient(pending.key), pending, session, onStage)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                revokeQuietly(session, pending.key)
+                clearPending()
+                throw LoginFailedException("2FA verification on your trusted device failed.")
+            }
+            saveSession(session)
+            clearPending()
+            onStage(LoginStage.LoadingPortfolio)
+        }
+
+    private suspend fun pollForSession(
+        pending: PendingLogin,
+        pollImmediately: Boolean,
+        onStage: (LoginStage) -> Unit,
+    ): Session {
+        var interval = pending.deviceCode.intervalSeconds
+        var wait = !pollImmediately
+        onStage(LoginStage.WaitingForBrowser)
+        while (true) {
+            if (System.currentTimeMillis() >= pending.expiresAt) {
+                clearPending()
+                throw LoginFailedException("The login code expired. Please try again.")
+            }
+            if (wait) delay(interval * 1000)
+            wait = true
+            val poll = try {
+                AuthApi.pollDeviceToken(pending.deviceCode.deviceCode, pending.key)
+            } catch (e: IOException) {
+                // Phones often cut the network of apps in the background; keep trying until the code expires.
+                continue
+            } catch (e: LoginFailedException) {
+                clearPending()
+                throw e
+            }
+            when (poll) {
+                DevicePoll.Pending -> Unit
+                DevicePoll.SlowDown -> interval += 2
+                is DevicePoll.Authorized -> {
+                    val tokens = poll.tokens
+                    val claims = AccessTokenClaims.parse(tokens.accessToken)
+                    val now = nowSeconds()
+                    return Session(
+                        accessToken = tokens.accessToken,
+                        refreshToken = tokens.refreshToken,
+                        expiresAt = tokens.expiresInSeconds?.let { now + it } ?: claims.expiresAt,
+                        personId = claims.personId,
+                        dpopThumbprint = pending.key.thumbprint,
+                        loginAt = now,
+                    )
                 }
             }
         }
+    }
 
-    private suspend fun secondFactor(client: GraphqlClient, session: Session, onStage: (LoginStage) -> Unit) {
+    private suspend fun secondFactor(
+        client: GraphqlClient,
+        pending: PendingLogin,
+        session: Session,
+        onStage: (LoginStage) -> Unit,
+    ) {
         val token = session.accessToken
         val userId = session.personId
-        val stateData = client.execute(
-            token,
-            Queries.IS_2FA_ON_LOGIN_ENABLED,
-            JSONObject().put("input", JSONObject().put("userId", userId)),
-            "Is2faOnLoginEnabled",
-        ).optJSONObject("is2faOnLoginEnabled")
-        if (stateData?.optBoolean("enabled") != true) return
-        if (stateData.optBoolean("hasApprovedSession")) return
-
-        val mfaSessionId = client.execute(
-            token,
-            Queries.START_2FA_ON_LOGIN,
-            JSONObject().put(
-                "input",
-                JSONObject().put("userId", userId).put("deviceName", "CLI").put("deviceType", "CLI"),
-            ),
-            "Start2faOnLogin",
-        ).optJSONObject("start2faOnLogin")?.optString("mfaSessionId")?.takeIf { it.isNotBlank() }
-            ?: throw LoginFailedException("2FA is enabled but no MFA session was returned")
-
-        onStage(LoginStage.WaitingForSecondFactor)
-        val deadline = System.currentTimeMillis() + 120_000
-        while (System.currentTimeMillis() < deadline) {
-            val status = client.execute(
+        val mfaSessionId = pending.mfaSessionId ?: run {
+            val stateData = client.execute(
                 token,
-                Queries.VALIDATE_2FA_ON_LOGIN,
+                Queries.IS_2FA_ON_LOGIN_ENABLED,
+                JSONObject().put("input", JSONObject().put("userId", userId)),
+                "Is2faOnLoginEnabled",
+            ).optJSONObject("is2faOnLoginEnabled")
+            if (stateData?.optBoolean("enabled") != true) return
+            if (stateData.optBoolean("hasApprovedSession")) return
+
+            val id = client.execute(
+                token,
+                Queries.START_2FA_ON_LOGIN,
                 JSONObject().put(
                     "input",
-                    JSONObject().put("userId", userId).put("mfaSessionId", mfaSessionId),
+                    JSONObject().put("userId", userId).put("deviceName", "CLI").put("deviceType", "CLI"),
                 ),
-                "Validate2faOnLogin",
-            ).optJSONObject("validate2faOnLogin")?.optString("status")
+                "Start2faOnLogin",
+            ).optJSONObject("start2faOnLogin")?.optString("mfaSessionId")?.takeIf { it.isNotBlank() }
+                ?: throw LoginFailedException("2FA is enabled but no MFA session was returned")
+            pending.mfaSessionId = id
+            pending.mfaDeadline = System.currentTimeMillis() + 120_000
+            savePending(pending)
+            id
+        }
+
+        onStage(LoginStage.WaitingForSecondFactor)
+        while (System.currentTimeMillis() < pending.mfaDeadline) {
+            val status = try {
+                client.execute(
+                    token,
+                    Queries.VALIDATE_2FA_ON_LOGIN,
+                    JSONObject().put(
+                        "input",
+                        JSONObject().put("userId", userId).put("mfaSessionId", mfaSessionId),
+                    ),
+                    "Validate2faOnLogin",
+                ).optJSONObject("validate2faOnLogin")?.optString("status")
+            } catch (e: IOException) {
+                "PENDING"
+            }
             when (status) {
                 "SUCCESS" -> return
                 "PENDING" -> delay(2_000)
@@ -130,6 +225,27 @@ class SessionManager(context: Context) {
         }
         throw LoginFailedException("2FA login challenge timed out")
     }
+
+    private fun savePending(pending: PendingLogin) {
+        val device = pending.deviceCode
+        store.put(
+            PENDING,
+            JSONObject()
+                .put("thumbprint", pending.key.thumbprint)
+                .put("deviceCode", device.deviceCode)
+                .put("userCode", device.userCode)
+                .put("verificationUri", device.verificationUri)
+                .put("verificationUriComplete", device.verificationUriComplete)
+                .put("interval", device.intervalSeconds)
+                .put("expiresAt", pending.expiresAt)
+                .put("session", pending.session?.toJson())
+                .put("mfaSessionId", pending.mfaSessionId)
+                .put("mfaDeadline", pending.mfaDeadline)
+                .toString(),
+        )
+    }
+
+    private fun clearPending() = store.put(PENDING, null)
 
     /**
      * Runs [block] with a valid access token. Refreshes proactively and once more if the
@@ -229,5 +345,6 @@ class SessionManager(context: Context) {
 
     private companion object {
         const val SESSION = "session"
+        const val PENDING = "pending_login"
     }
 }

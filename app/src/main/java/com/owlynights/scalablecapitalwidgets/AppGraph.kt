@@ -3,6 +3,7 @@ package com.owlynights.scalablecapitalwidgets
 import android.content.Context
 import kotlinx.coroutines.flow.MutableStateFlow
 import com.owlynights.scalablecapitalwidgets.data.PortfolioRepository
+import com.owlynights.scalablecapitalwidgets.login.LoginController
 import com.owlynights.scalablecapitalwidgets.data.SessionManager
 import com.owlynights.scalablecapitalwidgets.data.SettingsStore
 import com.owlynights.scalablecapitalwidgets.data.SnapshotStore
@@ -13,6 +14,7 @@ class AppGraph private constructor(context: Context) {
     val settings = SettingsStore(context)
     val snapshots = SnapshotStore(context)
     val repository = PortfolioRepository(sessions, settings, snapshots)
+    val login = LoginController(context)
 
     /** "Now" for the widgets' "5 min ago" labels; advanced once a minute by WidgetTicker. */
     val clock = MutableStateFlow(System.currentTimeMillis())

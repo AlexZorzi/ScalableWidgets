@@ -47,6 +47,8 @@ sealed interface AuthState {
 
 sealed interface LoginStage {
     data object WaitingForBrowser : LoginStage
+    /** Scalable accepted the code; the browser is no longer needed. */
+    data object BrowserConfirmed : LoginStage
     data object WaitingForSecondFactor : LoginStage
     data object LoadingPortfolio : LoginStage
 }

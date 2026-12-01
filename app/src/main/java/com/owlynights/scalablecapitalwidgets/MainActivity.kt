@@ -21,7 +21,7 @@ import com.owlynights.scalablecapitalwidgets.ui.AboutScreen
 import com.owlynights.scalablecapitalwidgets.ui.CustomListScreen
 import com.owlynights.scalablecapitalwidgets.ui.HomeScreen
 import com.owlynights.scalablecapitalwidgets.ui.LoginScreen
-import com.owlynights.scalablecapitalwidgets.ui.LoginUi
+import com.owlynights.scalablecapitalwidgets.login.LoginUi
 import com.owlynights.scalablecapitalwidgets.ui.MainViewModel
 import com.owlynights.scalablecapitalwidgets.ui.OnboardingScreen
 import com.owlynights.scalablecapitalwidgets.ui.TERMS_VERSION
